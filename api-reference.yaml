@@ -1,0 +1,2115 @@
+openapi: 3.1.0
+info:
+  title: Stud or Dud API
+  version: 1.0.0
+  description: |
+    Dating background check API for the Stud or Dud platform.
+
+    ## Architecture
+
+    The API is split across **two services**:
+
+    | Service | Runtime | Base URL |
+    |---------|---------|----------|
+    | **Backend** | FastAPI on Cloud Run | `https://dating-agent-751416670633.us-central1.run.app` |
+    | **Functions** | Firebase Cloud Functions v2 | `https://us-central1-stud-or-dud-v3.cloudfunctions.net` |
+
+    ## Authentication
+
+    All endpoints require a **Firebase ID Token** passed as a Bearer token:
+    ```
+    Authorization: Bearer <firebase-id-token>
+    ```
+
+    Admin endpoints additionally require the authenticated user's email to exist in the Firestore `admins` collection.
+
+    ## External Integrations
+
+    | Provider | Purpose | Protocol |
+    |----------|---------|----------|
+    | **Enformion** | Person search & criminal records | REST (galaxy-ap headers) |
+    | **Vertex AI (Gemini 2.0 Flash)** | AI analysis & search assistance | Google Cloud SDK |
+    | **Cloud Storage** | Raw data archival | Google Cloud SDK |
+    | **Firestore** | Profile/user persistence | Firebase SDK |
+
+  contact:
+    name: Stud or Dud Engineering
+  license:
+    name: Proprietary
+
+servers:
+  - url: https://dating-agent-751416670633.us-central1.run.app
+    description: Cloud Run Backend (FastAPI)
+  - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+    description: Firebase Cloud Functions
+
+tags:
+  - name: Backend – Health
+    description: Health and status checks (Cloud Run)
+  - name: Backend – Search
+    description: Person search via Enformion Teaser (Cloud Run)
+  - name: Backend – Profile
+    description: Dating profile with mini report + AI overview (Cloud Run)
+  - name: Backend – Analysis
+    description: Comprehensive analysis & report endpoints (Cloud Run)
+  - name: Backend – Legacy
+    description: Legacy dating check endpoint (Cloud Run)
+  - name: Functions – Search
+    description: Person search via PeopleFinders (Cloud Functions)
+  - name: Functions – Profile
+    description: Profile CRUD operations (Cloud Functions)
+  - name: Functions – Report
+    description: Report retrieval (Cloud Functions)
+  - name: Functions – Events
+    description: Date reminder & event operations (Cloud Functions)
+  - name: Functions – AI
+    description: Vertex AI callable functions (Cloud Functions)
+  - name: Functions – Admin
+    description: Admin portal operations (Cloud Functions)
+  - name: External – Enformion
+    description: Enformion background check API integration
+
+# ─────────────────────────────────────────────────────────────────────
+# PATHS
+# ─────────────────────────────────────────────────────────────────────
+paths:
+
+  # ═══════════════════════════════════════════════════════════════════
+  # BACKEND (Cloud Run – FastAPI)
+  # ═══════════════════════════════════════════════════════════════════
+
+  /:
+    get:
+      operationId: root
+      summary: Health check
+      tags: [Backend – Health]
+      servers:
+        - url: https://dating-agent-751416670633.us-central1.run.app
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, service, timestamp]
+                properties:
+                  status:
+                    type: string
+                    example: healthy
+                  service:
+                    type: string
+                    example: Stud or Dud
+                  timestamp:
+                    type: string
+                    format: date-time
+                    example: '2025-01-15T12:00:00'
+
+  /health:
+    get:
+      operationId: healthCheck
+      summary: Detailed health check
+      tags: [Backend – Health]
+      servers:
+        - url: https://dating-agent-751416670633.us-central1.run.app
+      responses:
+        '200':
+          description: Detailed system health
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, ai_model, gemini_initialized, enformion_configured, criminal_records_configured, timestamp]
+                properties:
+                  status:
+                    type: string
+                    example: healthy
+                  ai_model:
+                    type: string
+                    example: Gemini 2.0 Flash (via Vertex AI)
+                  gemini_initialized:
+                    type: boolean
+                  enformion_configured:
+                    type: boolean
+                  criminal_records_configured:
+                    type: boolean
+                  timestamp:
+                    type: string
+                    format: date-time
+
+  /api/search:
+    post:
+      operationId: searchPerson
+      summary: Search for a person (Teaser)
+      description: |
+        Search for a person by name and optional filters using Enformion **Teaser** search type.
+        Returns `PersonIdentity` matches only — no background data yet.
+        Results include teaser metadata (phone count, address count, etc.) and a rule-based one-liner.
+      tags: [Backend – Search]
+      servers:
+        - url: https://dating-agent-751416670633.us-central1.run.app
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PersonSearchRequest'
+            example:
+              firstName: John
+              lastName: Doe
+              city: Sacramento
+              state: CA
+      responses:
+        '200':
+          description: Search results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResult'
+              example:
+                matches:
+                  - personKey: Ry0xMjM0NTY3ODkw
+                    name: John Michael Doe
+                    firstName: John
+                    middleName: Michael
+                    lastName: Doe
+                    city: Sacramento
+                    state: CA
+                    age: 35
+                    phoneCount: 3
+                    addressCount: 5
+                    relativeCount: 8
+                    emailCount: 2
+                    teaserOneLiner: "35yo in Sacramento, CA — 5 addresses, 3 phones, 8 relatives"
+                count: 1
+        '400':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Enformion API error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/dating-profile:
+    post:
+      operationId: getDatingProfile
+      summary: Get complete dating profile
+      description: |
+        Fetches a full dating profile including mini report and AI overview.
+        Uses Enformion **Person** search type for full data (after narrowing to a single result).
+
+        **Flow:**
+        1. Resolve person via `personKey` (base64-encoded TahoeID) or search params
+        2. Fetch full Person data from Enformion
+        3. Fetch criminal records from Enformion Criminal V2
+        4. Build `MiniReport` from raw data
+        5. Generate `AiOverview` via Vertex AI (Gemini 2.0 Flash)
+        6. Archive raw data to Cloud Storage
+        7. Return combined response
+      tags: [Backend – Profile]
+      servers:
+        - url: https://dating-agent-751416670633.us-central1.run.app
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DatingProfileRequest'
+            examples:
+              byPersonKey:
+                summary: Lookup by personKey
+                value:
+                  personKey: Ry0xMjM0NTY3ODkw
+                  user_id: firebase-uid-123
+              bySearchParams:
+                summary: Lookup by name
+                value:
+                  first_name: John
+                  last_name: Doe
+                  city: Sacramento
+                  state: CA
+                  user_id: firebase-uid-123
+      responses:
+        '200':
+          description: Complete dating profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatingProfileResponse'
+        '400':
+          description: Missing required fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Person not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Enformion or AI service error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/dating-profile/stream:
+    post:
+      operationId: streamDatingProfile
+      summary: Stream dating profile (SSE)
+      description: |
+        Same logic as `/api/dating-profile` but returns **Server-Sent Events** for real-time progress updates.
+
+        **SSE Event Format:**
+        ```
+        data: {"progress": {"step": "enformion", "status": "running", "message": "Searching records..."}}
+        data: {"progress": {"step": "criminal", "status": "running", "message": "Checking criminal records..."}}
+        data: {"progress": {"step": "ai", "status": "running", "message": "Generating AI overview..."}}
+        data: {"result": { ...DatingProfileResponse }}
+        ```
+      tags: [Backend – Profile]
+      servers:
+        - url: https://dating-agent-751416670633.us-central1.run.app
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DatingProfileRequest'
+      responses:
+        '200':
+          description: SSE stream of progress events followed by final result
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  Newline-delimited SSE events. Each line is `data: <json>\n\n`.
+                  Progress events have `{ progress: ProfileProgress }`.
+                  Final event has `{ result: DatingProfileResponse }`.
+
+  /api/comprehensive-analysis:
+    post:
+      operationId: getComprehensiveAnalysis
+      summary: Get 7-section comprehensive analysis
+      description: |
+        Deep-dive analysis with full 7-section markdown report.
+        More expensive than standard profile — called only on user request.
+
+        **Sections:**
+        1. Relationship & Family History
+        2. Financial Stability
+        3. Criminal Background
+        4. Professional Background
+        5. Residential Stability
+        6. Digital Footprint
+        7. Overall Assessment
+      tags: [Backend – Analysis]
+      servers:
+        - url: https://dating-agent-751416670633.us-central1.run.app
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DatingProfileRequest'
+      responses:
+        '200':
+          description: Comprehensive analysis result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComprehensiveAnalysisResponse'
+        '500':
+          description: Analysis failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/comprehensive-report:
+    post:
+      operationId: getComprehensiveReport
+      summary: Fetch comprehensive report data
+      description: |
+        Fetches and processes a comprehensive report with smart caching.
+        Returns structured data suitable for the ComprehensiveReportViewer modal.
+
+        **Caching:** Checks Cloud Storage for existing report (1hr TTL).
+        If cached report exists and is fresh, returns it directly.
+      tags: [Backend – Analysis]
+      servers:
+        - url: https://dating-agent-751416670633.us-central1.run.app
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComprehensiveReportRequest'
+            example:
+              personKey: Ry0xMjM0NTY3ODkw
+              user_id: firebase-uid-123
+      responses:
+        '200':
+          description: Comprehensive report data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComprehensiveReportData'
+        '404':
+          description: No data found for personKey
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Report generation failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/dating-check:
+    post:
+      operationId: datingCheck
+      summary: Legacy dating safety check
+      description: |
+        **LEGACY** — Original all-in-one endpoint.
+        Calls Enformion for person data + criminal records, then runs Vertex AI analysis.
+        Prefer `/api/dating-profile` for new integrations.
+      tags: [Backend – Legacy]
+      servers:
+        - url: https://dating-agent-751416670633.us-central1.run.app
+      deprecated: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PersonCheckRequest'
+            example:
+              first_name: John
+              last_name: Doe
+              city: Sacramento
+              state: CA
+      responses:
+        '200':
+          description: Full dating analysis
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatingAnalysisResponse'
+
+  # ═══════════════════════════════════════════════════════════════════
+  # FIREBASE CLOUD FUNCTIONS – API (HTTP onRequest)
+  # ═══════════════════════════════════════════════════════════════════
+
+  /searchPerson:
+    post:
+      operationId: fn_searchPerson
+      summary: Search person via PeopleFinders
+      tags: [Functions – Search]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FnSearchRequest'
+            example:
+              name: John Doe
+              city: Sacramento
+              state: CA
+      responses:
+        '200':
+          description: Person search results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  matches:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PersonIdentity'
+                  count:
+                    type: integer
+        '401':
+          description: Unauthorized
+        '400':
+          description: Validation error
+
+  /getProfile:
+    post:
+      operationId: fn_getProfile
+      summary: Get mini report for a person
+      tags: [Functions – Report]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [personKey]
+              properties:
+                personKey:
+                  type: string
+                  minLength: 1
+      responses:
+        '200':
+          description: Mini report data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MiniReport'
+
+  /getReport:
+    post:
+      operationId: fn_getReport
+      summary: Get comprehensive report
+      description: |
+        Fetches comprehensive report from PeopleFinders and stores reference in Firestore.
+
+        **Side effects:**
+        - Creates `reports/{uid}/people/{personKey}/comprehensive/{autoId}` doc
+        - Sets `hasComprehensiveReport: true` on `profiles/{uid}/people/{personKey}`
+      tags: [Functions – Report]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [personKey]
+              properties:
+                personKey:
+                  type: string
+                  minLength: 1
+      responses:
+        '200':
+          description: Report fetched and saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  report:
+                    type: object
+                    description: Full comprehensive report from PeopleFinders
+                  savedAt:
+                    type: integer
+                    description: Unix timestamp (ms)
+
+  /saveProfile:
+    post:
+      operationId: fn_saveProfile
+      summary: Save profile data
+      tags: [Functions – Profile]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FnSaveProfileRequest'
+      responses:
+        '200':
+          description: Profile saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, personKey, updatedAt]
+                properties:
+                  success:
+                    type: boolean
+                    const: true
+                  personKey:
+                    type: string
+                  updatedAt:
+                    type: integer
+                    description: Unix timestamp (ms)
+
+  /saveNote:
+    post:
+      operationId: fn_saveNote
+      summary: Save a note to a profile
+      tags: [Functions – Profile]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FnSaveNoteRequest'
+            example:
+              personKey: Ry0xMjM0NTY3ODkw
+              content: Met at coffee shop, seemed nice.
+      responses:
+        '200':
+          description: Note saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, personId, content, createdAt, updatedAt]
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                  personId:
+                    type: string
+                  content:
+                    type: string
+                  createdAt:
+                    type: integer
+                  updatedAt:
+                    type: integer
+
+  /setRating:
+    post:
+      operationId: fn_setRating
+      summary: Set stud/dud rating
+      tags: [Functions – Profile]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FnSetRatingRequest'
+            example:
+              personKey: Ry0xMjM0NTY3ODkw
+              rating: stud
+      responses:
+        '200':
+          description: Rating saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, personKey, rating, updatedAt]
+                properties:
+                  success:
+                    type: boolean
+                    const: true
+                  personKey:
+                    type: string
+                  rating:
+                    $ref: '#/components/schemas/Rating'
+                  updatedAt:
+                    type: integer
+
+  /purchaseComprehensiveReport:
+    post:
+      operationId: fn_purchaseComprehensiveReport
+      summary: Record comprehensive report purchase
+      description: |
+        Records the purchase intent in Firestore. Sets `hasComprehensiveReport: true` and
+        `comprehensiveReportPurchasedAt` on the profile document.
+      tags: [Functions – Report]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [personKey]
+              properties:
+                personKey:
+                  type: string
+                  minLength: 1
+      responses:
+        '200':
+          description: Purchase recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, purchasedAt]
+                properties:
+                  success:
+                    type: boolean
+                    const: true
+                  purchasedAt:
+                    type: integer
+                    description: Unix timestamp (ms)
+
+  /saveReminder:
+    post:
+      operationId: fn_saveReminder
+      summary: Save a date reminder
+      tags: [Functions – Events]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FnDateReminderRequest'
+            example:
+              personKey: Ry0xMjM0NTY3ODkw
+              event:
+                title: Coffee date
+                dateTime: 1705363200000
+                location: Blue Bottle Coffee
+                notes: Remember to ask about hobbies
+                channels:
+                  browser: true
+                  email: false
+      responses:
+        '200':
+          description: Reminder saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DateEventResponse'
+
+  /updateEventNotes:
+    post:
+      operationId: fn_updateEventNotes
+      summary: Update pre/post event notes
+      tags: [Functions – Events]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [personKey, eventId, noteType, content]
+              properties:
+                personKey:
+                  type: string
+                eventId:
+                  type: string
+                noteType:
+                  type: string
+                  enum: [pre, post]
+                content:
+                  type: string
+      responses:
+        '200':
+          description: Notes updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    const: true
+
+  /markNotificationSent:
+    post:
+      operationId: fn_markNotificationSent
+      summary: Mark event notification as sent
+      tags: [Functions – Events]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [personKey, eventId, notificationType]
+              properties:
+                personKey:
+                  type: string
+                eventId:
+                  type: string
+                notificationType:
+                  type: string
+                  enum: [browser, email]
+      responses:
+        '200':
+          description: Notification marked as sent
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    const: true
+
+  # ═══════════════════════════════════════════════════════════════════
+  # FIREBASE CLOUD FUNCTIONS – AI (Callable onCall)
+  # ═══════════════════════════════════════════════════════════════════
+
+  /analyzeMiniReport:
+    post:
+      operationId: fn_analyzeMiniReport
+      summary: AI analysis of mini report
+      description: |
+        **Firebase Callable Function** (invoked via Firebase SDK, not raw HTTP).
+
+        Uses Vertex AI Gemini to generate a playful, safety-first AI overview from a MiniReport.
+
+        - **Model:** Gemini 1.5 Flash (configurable via env)
+        - **Temperature:** 0.7
+        - **Max tokens:** 500
+      tags: [Functions – AI]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - firebaseAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnalyzeMiniReportRequest'
+      responses:
+        '200':
+          description: AI-generated overview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AiOverview'
+              example:
+                summary: "John shows a stable residential history with property ownership and no criminal flags. Professional licenses suggest career stability."
+                riskFlags:
+                  - "2 divorces may indicate relationship patterns"
+                oneLiner: "More addresses than a pizza menu, but not a single slice of criminal history."
+                confidence: 0.82
+
+  /assistNarrowing:
+    post:
+      operationId: fn_assistNarrowing
+      summary: AI search narrowing assistance
+      description: |
+        **Firebase Callable Function** (invoked via Firebase SDK, not raw HTTP).
+
+        Suggests which search field to ask for next based on current search state.
+
+        - **Model:** Gemini 1.5 Flash (configurable via env)
+        - **Temperature:** 0.7
+        - **Max tokens:** 300
+      tags: [Functions – AI]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - firebaseAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssistNarrowingRequest'
+            example:
+              searchState:
+                hadResults: multiple
+                provided: [name, phone]
+                missing: [cityState, ageRange, middleName, email]
+      responses:
+        '200':
+          description: Narrowing suggestions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistNarrowingResponse'
+              example:
+                askNext:
+                  - field: cityState
+                    prompt: "Which city and state does John live in?"
+                  - field: ageRange
+                    prompt: "How old is John approximately?"
+                rationale: "City/state is the strongest disambiguator for common names."
+
+  # ═══════════════════════════════════════════════════════════════════
+  # FIREBASE CLOUD FUNCTIONS – ADMIN (Callable onCall)
+  # ═══════════════════════════════════════════════════════════════════
+
+  /getSystemStats:
+    post:
+      operationId: fn_getSystemStats
+      summary: Get system-wide statistics
+      tags: [Functions – Admin]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - adminAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              description: No request body required
+      responses:
+        '200':
+          description: System statistics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemStats'
+
+  /getUsers:
+    post:
+      operationId: fn_getUsers
+      summary: List users with filtering and pagination
+      tags: [Functions – Admin]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - adminAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetUsersRequest'
+            example:
+              page: 1
+              limit: 50
+              filters:
+                status: [active]
+                sortBy: createdAt
+                sortOrder: desc
+      responses:
+        '200':
+          description: Paginated user list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetUsersResponse'
+
+  /getUserDetail:
+    post:
+      operationId: fn_getUserDetail
+      summary: Get detailed user info
+      tags: [Functions – Admin]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - adminAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uid]
+              properties:
+                uid:
+                  type: string
+      responses:
+        '200':
+          description: Full user detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserDetail'
+
+  /updateUserStatus:
+    post:
+      operationId: fn_updateUserStatus
+      summary: Update user status
+      description: |
+        Updates a user's status. Setting status to `deleted` requires **super_admin** role.
+
+        **Side effects:**
+        - Updates `users/{uid}` Firestore doc
+        - Enables/disables Firebase Auth account
+        - Logs action in `admin_actions` collection
+      tags: [Functions – Admin]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - adminAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uid, status]
+              properties:
+                uid:
+                  type: string
+                status:
+                  type: string
+                  enum: [active, suspended, deleted]
+      responses:
+        '200':
+          description: Status updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    const: true
+
+  /resetUserPassword:
+    post:
+      operationId: fn_resetUserPassword
+      summary: Generate password reset link
+      description: |
+        Generates a Firebase password reset link for the specified email.
+        Logs the action in the `admin_actions` collection.
+      tags: [Functions – Admin]
+      servers:
+        - url: https://us-central1-stud-or-dud-v3.cloudfunctions.net
+      security:
+        - adminAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        '200':
+          description: Reset link generated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, resetLink]
+                properties:
+                  success:
+                    type: boolean
+                    const: true
+                  resetLink:
+                    type: string
+                    format: uri
+
+# ─────────────────────────────────────────────────────────────────────
+# COMPONENTS
+# ─────────────────────────────────────────────────────────────────────
+components:
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Firebase ID Token
+      description: Firebase ID Token obtained via `user.getIdToken()`
+    firebaseAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Firebase ID Token
+      description: Firebase Auth for callable functions (passed via Firebase SDK)
+    adminAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Firebase ID Token
+      description: Firebase Auth + email must exist in Firestore `admins` collection
+
+  schemas:
+
+    # ─────────────────────────────────────────────────────────────────
+    # BACKEND REQUEST SCHEMAS
+    # ─────────────────────────────────────────────────────────────────
+
+    PersonSearchRequest:
+      type: object
+      required: [firstName]
+      properties:
+        firstName:
+          type: string
+          description: First name of the person to search
+        lastName:
+          type: string
+        phone:
+          type: string
+        city:
+          type: string
+          description: City name (fuzzy matching applied for common typos)
+        state:
+          type: string
+          description: Two-letter US state code
+        age:
+          type: integer
+        email:
+          type: string
+          format: email
+        middleName:
+          type: string
+
+    DatingProfileRequest:
+      type: object
+      description: |
+        Provide **either** `personKey` (preferred) or search params (`first_name` + `last_name`).
+        `user_id` is optional — when present, raw data is archived to Cloud Storage.
+      properties:
+        personKey:
+          type: string
+          description: Base64-encoded Enformion TahoeID
+        first_name:
+          type: string
+        last_name:
+          type: string
+        middle_name:
+          type: string
+        age:
+          type: integer
+        city:
+          type: string
+        state:
+          type: string
+        phone_number:
+          type: string
+        email_address:
+          type: string
+        tahoe_id:
+          type: string
+          description: Raw (decoded) TahoeID — e.g., `G-4648511308838970417`
+        user_id:
+          type: string
+          description: Firebase UID. Enables Cloud Storage archival when provided.
+
+    PersonCheckRequest:
+      type: object
+      required: [first_name, last_name]
+      description: Legacy request model for `/api/dating-check`
+      properties:
+        first_name:
+          type: string
+        last_name:
+          type: string
+        middle_name:
+          type: string
+        age:
+          type: integer
+        city:
+          type: string
+        state:
+          type: string
+        phone_number:
+          type: string
+        email_address:
+          type: string
+        tahoe_id:
+          type: string
+
+    ComprehensiveReportRequest:
+      type: object
+      required: [personKey, user_id]
+      properties:
+        personKey:
+          type: string
+          description: Base64-encoded TahoeID
+        user_id:
+          type: string
+          description: Firebase UID
+
+    # ─────────────────────────────────────────────────────────────────
+    # BACKEND RESPONSE SCHEMAS
+    # ─────────────────────────────────────────────────────────────────
+
+    PersonIdentity:
+      type: object
+      required: [personKey, name]
+      properties:
+        personKey:
+          type: string
+          description: Base64-encoded TahoeID (unique person identifier)
+        name:
+          type: string
+          description: Full display name
+        firstName:
+          type: string
+        middleName:
+          type: string
+        lastName:
+          type: string
+        city:
+          type: string
+          nullable: true
+        state:
+          type: string
+          nullable: true
+        age:
+          type: integer
+          nullable: true
+        phone:
+          type: string
+          nullable: true
+        email:
+          type: string
+          nullable: true
+        phoneCount:
+          type: integer
+          description: Number of known phone numbers (teaser only)
+        addressCount:
+          type: integer
+          description: Number of known addresses (teaser only)
+        relativeCount:
+          type: integer
+          description: Number of known relatives (teaser only)
+        emailCount:
+          type: integer
+          description: Number of known email addresses (teaser only)
+        indicators:
+          type: object
+          additionalProperties:
+            type: boolean
+          description: Teaser flag indicators
+        teaserOneLiner:
+          type: string
+          description: Rule-based one-liner summary from teaser data
+
+    SearchResult:
+      type: object
+      required: [matches, count]
+      properties:
+        matches:
+          type: array
+          items:
+            $ref: '#/components/schemas/PersonIdentity'
+        count:
+          type: integer
+
+    MiniReport:
+      type: object
+      required: [addressHistory, propertyOwnership, workAndLicensing, bankruptciesAndTaxLiens, criminalRecords, marriageAndDivorce]
+      properties:
+        addressHistory:
+          $ref: '#/components/schemas/AddressHistory'
+        propertyOwnership:
+          $ref: '#/components/schemas/PropertyOwnership'
+        workAndLicensing:
+          $ref: '#/components/schemas/WorkAndLicensing'
+        bankruptciesAndTaxLiens:
+          $ref: '#/components/schemas/BankruptciesAndTaxLiens'
+        criminalRecords:
+          $ref: '#/components/schemas/CriminalRecords'
+        marriageAndDivorce:
+          $ref: '#/components/schemas/MarriageAndDivorce'
+
+    AddressHistory:
+      type: object
+      required: [count, hasMultipleStates, recentMoves]
+      properties:
+        count:
+          type: integer
+          description: Total number of known addresses
+        hasMultipleStates:
+          type: boolean
+          description: Whether person has lived in more than one state
+        recentMoves:
+          type: integer
+          description: Number of address changes in the last 2 years
+
+    PropertyOwnership:
+      type: object
+      required: [count, hasForeclosures]
+      properties:
+        count:
+          type: integer
+          description: Number of owned properties
+        totalValue:
+          type: integer
+          nullable: true
+          description: Combined assessed value of all properties (USD)
+        hasForeclosures:
+          type: boolean
+
+    WorkAndLicensing:
+      type: object
+      required: [professionalLicenses, businessRecords, hasActiveEmployment]
+      properties:
+        professionalLicenses:
+          type: integer
+        businessRecords:
+          type: integer
+        hasActiveEmployment:
+          type: boolean
+
+    BankruptciesAndTaxLiens:
+      type: object
+      required: [bankruptcies, taxLiens, judgments]
+      properties:
+        bankruptcies:
+          type: integer
+        taxLiens:
+          type: integer
+        judgments:
+          type: integer
+
+    CriminalRecords:
+      type: object
+      required: [count, hasFelonies, hasSexOffenses, hasViolentCrimes]
+      properties:
+        count:
+          type: integer
+          description: Total criminal record entries
+        hasFelonies:
+          type: boolean
+        hasSexOffenses:
+          type: boolean
+        hasViolentCrimes:
+          type: boolean
+
+    MarriageAndDivorce:
+      type: object
+      required: [marriages, divorces]
+      properties:
+        marriages:
+          type: integer
+        divorces:
+          type: integer
+        currentStatus:
+          type: string
+          enum: [single, married, divorced, unknown]
+          nullable: true
+          description: Inferred from relativesSummary spouse entries
+
+    AiOverview:
+      type: object
+      required: [summary, riskFlags, oneLiner, confidence]
+      properties:
+        summary:
+          type: string
+          description: 2-3 sentence overview of the person's background
+        riskFlags:
+          type: array
+          items:
+            type: string
+          description: Top concerns identified by AI
+        oneLiner:
+          type: string
+          description: Playful one-sentence takeaway
+        confidence:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: AI confidence score
+
+    DatingProfileResponse:
+      type: object
+      required: [success, personKey, identity, miniReport, riskScore, riskLevel]
+      properties:
+        success:
+          type: boolean
+        personKey:
+          type: string
+        identity:
+          $ref: '#/components/schemas/PersonIdentity'
+        miniReport:
+          $ref: '#/components/schemas/MiniReport'
+        aiOverview:
+          $ref: '#/components/schemas/AiOverview'
+          nullable: true
+          description: May be null if Vertex AI call fails
+        fullAnalysis:
+          type: string
+          nullable: true
+          description: Full comprehensive analysis text
+        riskScore:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Composite risk score (0 = safe, 100 = high risk)
+        riskLevel:
+          type: string
+          enum: [LOW_RISK, MODERATE_RISK, HIGH_RISK, SERIOUS_CONCERNS]
+
+    ComprehensiveAnalysisResponse:
+      type: object
+      required: [success, personKey, fullAnalysis, relationshipAnalysis, financialAnalysis, positiveIndicators, redFlags]
+      properties:
+        success:
+          type: boolean
+        personKey:
+          type: string
+        fullAnalysis:
+          type: string
+          description: Full 7-section markdown report
+        relationshipAnalysis:
+          type: object
+          additionalProperties: true
+          description: Structured relationship/family analysis
+        financialAnalysis:
+          type: object
+          additionalProperties: true
+          description: Structured financial stability analysis
+        criminalAnalysis:
+          type: object
+          additionalProperties: true
+          nullable: true
+          description: Structured criminal background analysis (null if no records)
+        positiveIndicators:
+          type: array
+          items:
+            type: string
+          description: Green flags identified
+        redFlags:
+          type: array
+          items:
+            type: string
+          description: Red flags identified
+
+    ComprehensiveReportData:
+      type: object
+      required: [personKey, generatedAt, subject, addressHistory, associates, relatives, criminalRecords, financialRecords, propertyRecords, professionalInfo, marriageRecords]
+      description: Structured data for ComprehensiveReportViewer modal
+      properties:
+        personKey:
+          type: string
+        generatedAt:
+          type: integer
+          description: Unix timestamp (ms)
+        subject:
+          type: object
+          description: |
+            Full contact info for the subject. Includes:
+            - `name`, `age`, `dob`
+            - `addresses[]` with full address details
+            - `phones[]` with phone numbers
+            - `emails[]` with email addresses
+          additionalProperties: true
+        addressHistory:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: All known addresses with dates and details
+        associates:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              relationship:
+                type: string
+            additionalProperties: true
+          description: Known associates (name + relationship only)
+        relatives:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              relationship:
+                type: string
+            additionalProperties: true
+          description: Known relatives (name + relationship only)
+        criminalRecords:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: Criminal record entries
+        financialRecords:
+          type: object
+          description: "Grouped by type: liens, judgments, bankruptcies (from Enformion `debtV2Records` filtered by `debtType`)"
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              additionalProperties: true
+        propertyRecords:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: Property ownership records with assessed value, purchase price, year built
+        professionalInfo:
+          type: object
+          description: "Grouped: licenses, business records"
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              additionalProperties: true
+        marriageRecords:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: Extracted from relativesSummary spouse entries
+
+    DatingAnalysisResponse:
+      type: object
+      deprecated: true
+      description: Legacy response from `/api/dating-check`
+      required: [success, person_name, dating_risk_score, overall_recommendation, ai_analysis, relationship_analysis, financial_analysis, positive_indicators, red_flags]
+      properties:
+        success:
+          type: boolean
+        person_name:
+          type: string
+        dating_risk_score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        overall_recommendation:
+          type: string
+        ai_analysis:
+          type: string
+          description: Detailed analysis text for the user
+        relationship_analysis:
+          type: object
+          additionalProperties: true
+        financial_analysis:
+          type: object
+          additionalProperties: true
+        criminal_analysis:
+          type: object
+          additionalProperties: true
+          nullable: true
+        positive_indicators:
+          type: array
+          items:
+            type: string
+        red_flags:
+          type: array
+          items:
+            type: string
+        raw_data:
+          type: object
+          additionalProperties: true
+          nullable: true
+
+    ProfileProgress:
+      type: object
+      required: [step, status, message]
+      description: SSE progress event payload
+      properties:
+        step:
+          type: string
+          enum: [enformion, criminal, ai, archive, complete]
+        status:
+          type: string
+          enum: [running, complete, error]
+        message:
+          type: string
+
+    Rating:
+      type: string
+      enum: [stud, dud]
+      nullable: true
+
+    ErrorResponse:
+      type: object
+      properties:
+        detail:
+          type: string
+
+    # ─────────────────────────────────────────────────────────────────
+    # FUNCTIONS REQUEST SCHEMAS (from Zod)
+    # ─────────────────────────────────────────────────────────────────
+
+    FnSearchRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: Full name to search
+        phone:
+          type: string
+        city:
+          type: string
+        state:
+          type: string
+          minLength: 2
+          maxLength: 2
+          description: Two-letter US state code
+        ageRange:
+          type: string
+        email:
+          type: string
+          format: email
+        middleName:
+          type: string
+
+    FnSaveProfileRequest:
+      type: object
+      required: [personKey, data]
+      properties:
+        personKey:
+          type: string
+        data:
+          type: object
+          properties:
+            identity:
+              $ref: '#/components/schemas/PersonIdentity'
+            miniReport:
+              $ref: '#/components/schemas/MiniReport'
+            aiOverview:
+              $ref: '#/components/schemas/AiOverview'
+            fullAnalysis:
+              type: string
+              nullable: true
+            rating:
+              $ref: '#/components/schemas/Rating'
+            avatarUrl:
+              type: string
+            photoUrls:
+              type: array
+              items:
+                type: string
+
+    FnSaveNoteRequest:
+      type: object
+      required: [personKey, content]
+      properties:
+        personKey:
+          type: string
+        content:
+          type: string
+          minLength: 1
+
+    FnSetRatingRequest:
+      type: object
+      required: [personKey, rating]
+      properties:
+        personKey:
+          type: string
+        rating:
+          $ref: '#/components/schemas/Rating'
+
+    FnDateReminderRequest:
+      type: object
+      required: [personKey, event]
+      properties:
+        personKey:
+          type: string
+        event:
+          type: object
+          required: [title, dateTime]
+          properties:
+            title:
+              type: string
+              minLength: 1
+            dateTime:
+              type: integer
+              description: Unix timestamp (ms)
+            location:
+              type: string
+            notes:
+              type: string
+            channels:
+              type: object
+              properties:
+                browser:
+                  type: boolean
+                  default: true
+                email:
+                  type: boolean
+                  default: false
+
+    DateEventResponse:
+      type: object
+      required: [id, personId, title, dateTime, channels, notificationsSent, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        personId:
+          type: string
+        title:
+          type: string
+        dateTime:
+          type: integer
+        location:
+          type: string
+        notes:
+          type: string
+        channels:
+          type: object
+          properties:
+            browser:
+              type: boolean
+            email:
+              type: boolean
+        notificationsSent:
+          type: object
+          properties:
+            browser:
+              type: boolean
+              default: false
+            email:
+              type: boolean
+              default: false
+        createdAt:
+          type: integer
+
+    # ─────────────────────────────────────────────────────────────────
+    # AI FUNCTION SCHEMAS
+    # ─────────────────────────────────────────────────────────────────
+
+    AnalyzeMiniReportRequest:
+      type: object
+      required: [person, miniReport]
+      properties:
+        person:
+          type: object
+          required: [name]
+          properties:
+            name:
+              type: string
+            city:
+              type: string
+            state:
+              type: string
+            age:
+              type: integer
+        miniReport:
+          $ref: '#/components/schemas/MiniReport'
+
+    AssistNarrowingRequest:
+      type: object
+      required: [searchState]
+      properties:
+        searchState:
+          type: object
+          required: [hadResults, provided, missing]
+          properties:
+            hadResults:
+              type: string
+              enum: [multiple, none, single]
+            provided:
+              type: array
+              items:
+                type: string
+              description: "Fields already provided (e.g., ['name', 'phone'])"
+            missing:
+              type: array
+              items:
+                type: string
+              description: "Fields not yet provided (e.g., ['cityState', 'ageRange', 'middleName', 'email'])"
+
+    AssistNarrowingResponse:
+      type: object
+      required: [askNext, rationale]
+      properties:
+        askNext:
+          type: array
+          items:
+            type: object
+            required: [field, prompt]
+            properties:
+              field:
+                type: string
+                enum: [cityState, ageRange, middleName, email]
+              prompt:
+                type: string
+                description: Human-friendly prompt to ask the user
+        rationale:
+          type: string
+          description: Why these fields were suggested
+
+    # ─────────────────────────────────────────────────────────────────
+    # ADMIN SCHEMAS
+    # ─────────────────────────────────────────────────────────────────
+
+    SystemStats:
+      type: object
+      properties:
+        users:
+          type: object
+          properties:
+            total:
+              type: integer
+            active:
+              type: integer
+            suspended:
+              type: integer
+            deleted:
+              type: integer
+            newToday:
+              type: integer
+            newThisWeek:
+              type: integer
+            newThisMonth:
+              type: integer
+        revenue:
+          type: object
+          properties:
+            today:
+              type: number
+            week:
+              type: number
+            month:
+              type: number
+            year:
+              type: number
+            allTime:
+              type: number
+            averagePerUser:
+              type: number
+        searches:
+          type: object
+          properties:
+            today:
+              type: integer
+            week:
+              type: integer
+            month:
+              type: integer
+            total:
+              type: integer
+        profiles:
+          type: object
+          properties:
+            today:
+              type: integer
+            week:
+              type: integer
+            month:
+              type: integer
+            total:
+              type: integer
+        reports:
+          type: object
+          properties:
+            today:
+              type: integer
+            week:
+              type: integer
+            month:
+              type: integer
+            total:
+              type: integer
+        usage:
+          type: object
+          properties:
+            vertexTokensToday:
+              type: integer
+            vertexTokensWeek:
+              type: integer
+            vertexTokensMonth:
+              type: integer
+            vertexCostToday:
+              type: number
+            vertexCostWeek:
+              type: number
+            vertexCostMonth:
+              type: number
+            enformionCallsToday:
+              type: integer
+            enformionCallsWeek:
+              type: integer
+            enformionCallsMonth:
+              type: integer
+            enformionCostToday:
+              type: number
+            enformionCostWeek:
+              type: number
+            enformionCostMonth:
+              type: number
+
+    GetUsersRequest:
+      type: object
+      properties:
+        page:
+          type: integer
+          default: 1
+        limit:
+          type: integer
+          default: 50
+        filters:
+          type: object
+          properties:
+            status:
+              type: array
+              items:
+                type: string
+                enum: [active, suspended, deleted]
+            dateRange:
+              type: object
+              properties:
+                start:
+                  type: string
+                  format: date
+                end:
+                  type: string
+                  format: date
+            revenueRange:
+              type: object
+              properties:
+                min:
+                  type: number
+                max:
+                  type: number
+            searchText:
+              type: string
+              description: Filters by email
+            sortBy:
+              type: string
+              enum: [email, createdAt, lastActive, searches, revenue]
+            sortOrder:
+              type: string
+              enum: [asc, desc]
+
+    GetUsersResponse:
+      type: object
+      required: [data, page, limit, total, totalPages, hasMore]
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            properties:
+              uid:
+                type: string
+              email:
+                type: string
+              createdAt:
+                type: integer
+              lastActive:
+                type: integer
+              status:
+                type: string
+              totalSearches:
+                type: integer
+              totalProfiles:
+                type: integer
+              totalReportsPurchased:
+                type: integer
+              lifetimeRevenue:
+                type: number
+        page:
+          type: integer
+        limit:
+          type: integer
+        total:
+          type: integer
+        totalPages:
+          type: integer
+        hasMore:
+          type: boolean
+
+    UserDetail:
+      type: object
+      properties:
+        uid:
+          type: string
+        email:
+          type: string
+        createdAt:
+          type: integer
+        lastActive:
+          type: integer
+        status:
+          type: string
+        savedProfiles:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              personName:
+                type: string
+              rating:
+                $ref: '#/components/schemas/Rating'
+              createdAt:
+                type: integer
+              updatedAt:
+                type: integer
+              notesCount:
+                type: integer
+              eventsCount:
+                type: integer
+              hasComprehensiveReport:
+                type: boolean
+        transactions:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        usageStats:
+          type: object
+          properties:
+            totalSearches:
+              type: integer
+            totalProfiles:
+              type: integer
+            totalReports:
+              type: integer
+            totalNotes:
+              type: integer
+            totalEvents:
+              type: integer
+            vertexTokensUsed:
+              type: integer
+            enformionCalls:
+              type: integer
+            lifetimeRevenue:
+              type: number
+        searchHistory:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              timestamp:
+                type: integer
+              query:
+                type: string
+                description: Comma-separated search values
+              resultsCount:
+                type: integer
+              results:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+
+    # ─────────────────────────────────────────────────────────────────
+    # ENFORMION INTEGRATION SCHEMAS
+    # ─────────────────────────────────────────────────────────────────
+
+    EnformionPersonSearchPayload:
+      type: object
+      description: |
+        Enformion Person/Teaser search request.
+        Uses **either** `TahoeId` (preferred) or name-based search fields.
+
+        **Headers required:**
+        - `galaxy-ap-name: <ap_name>`
+        - `galaxy-ap-password: <ap_password>`
+        - `galaxy-search-type: Teaser | Person`
+      properties:
+        TahoeId:
+          type: string
+          description: "Preferred — e.g., `G-4648511308838970417`"
+        FirstName:
+          type: string
+        MiddleName:
+          type: string
+        LastName:
+          type: string
+        Dob:
+          type: string
+        Age:
+          type: string
+        AgeRange:
+          type: string
+        Phone:
+          type: string
+        Email:
+          type: string
+        Addresses:
+          type: array
+          items:
+            type: object
+            properties:
+              City:
+                type: string
+              State:
+                type: string
+              Zip:
+                type: string
+              AddressLine1:
+                type: string
+              AddressLine2:
+                type: string
+        Includes:
+          type: array
+          items:
+            type: string
+          default:
+            - Addresses
+            - PhoneNumbers
+            - EmailAddresses
+            - RelativesSummary
+            - AssociatesSummary
+        FilterOptions:
+          type: array
+          items:
+            type: string
+          default:
+            - IncludeLowQualityAddresses
+        Page:
+          type: integer
+          default: 1
+        ResultsPerPage:
+          type: integer
+          default: 10
+
+    EnformionCriminalSearchPayload:
+      type: object
+      description: |
+        Enformion Criminal V2 search request.
+        Uses **either** `TahoeId` (most accurate) or name+DOB.
+
+        **Headers required:**
+        - `galaxy-ap-name: <ap_name>`
+        - `galaxy-ap-password: <ap_password>`
+        - `galaxy-search-type: CriminalV2`
+      required: [CategoryTypes, Page, ResultsPerPage]
+      properties:
+        TahoeId:
+          type: string
+          description: "Preferred — most accurate search method"
+        FirstName:
+          type: string
+          description: Required if TahoeId not provided
+        LastName:
+          type: string
+          description: Required if TahoeId not provided
+        Dob:
+          type: string
+          description: Date of birth (improves accuracy when TahoeId unavailable)
+        PersonCity:
+          type: string
+        PersonState:
+          type: string
+        CategoryTypes:
+          type: string
+          default: '0'
+          description: "0 = ALL categories (ARR, CRI, TRA, WAR, SEX)"
+        Page:
+          type: integer
+          default: 1
+        ResultsPerPage:
+          type: integer
+          default: 20
